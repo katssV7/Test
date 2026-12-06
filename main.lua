@@ -18,6 +18,7 @@ local Games = {
     [136092481121389] = "games/game15.lua",   -- Mount Usai
     [90267473725422] = "games/game16.lua",  -- Mount Floresia
     [84314122599999] = "games/game17.lua",  -- Mount Nestapa
+    [103394741086594] = "games/game18.lua", -- Ribeira Fishing
 }    
 
 local path = Games[game.PlaceId]
