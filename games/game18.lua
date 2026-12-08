@@ -14,7 +14,7 @@ local UI = loadstring(game:HttpGet(BASE .. "ui.lua"))()
 
 local W = UI:CreateWindow({
     Title     = "Sevoice",
-    Version   = "v2.2",
+    Version   = "v0.01",
     Game      = "Ribeira Fishing",
     Folder    = "Sevoice/Ribeira",
     ToggleKey = Enum.KeyCode.RightControl,
