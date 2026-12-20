@@ -8,8 +8,8 @@ local UI = loadstring(game:HttpGet(BASE .. "ui.lua"))()
 local W = UI:CreateWindow({
     Title     = "Sevoice",
     Version   = "v1.0",
-    Game      = "Rod And Reef",
-    Folder    = "Sevoice/RodAndReef",
+    Game      = "Mount Nestapa",
+    Folder    = "Sevoice/MountNestapa",
     ToggleKey = Enum.KeyCode.RightControl,
 })
 
@@ -642,7 +642,7 @@ end)
 -- Player and Home (+ Settings) live in ui.lua; each part is wrapped against errors.
 for _, step in ipairs({
     function() W:BuildPlayer(PlayerPage) end,
-    function() W:BuildHome({ Game = "Rod And Reef", Version = "v1.0" }, HomePage) end,
+    function() W:BuildHome({ Game = "Mount Nestapa", Version = "v1.0" }, HomePage) end,
 }) do
     local ok, err = pcall(step)
     if not ok then
@@ -653,5 +653,5 @@ end
 
 W:SelectPage("Main")
 W:Ready()
-W:OnBooted(function() N("Sevoice", "Rod And Reef loaded  ·  RCtrl to open/close", "#50C864", 4) end)
-print("[Rod And Reef] Auto Fishing + Auto Summit ready.")
+W:OnBooted(function() N("Sevoice", "Mount Nestapa loaded  ·  RCtrl to open/close", "#50C864", 4) end)
+print("[Mount Nestapa] Auto Fishing + Auto Summit ready.")
