@@ -35,7 +35,8 @@ local CYCLE_DELAY = 0.6    -- jeda antar lemparan (detik)
 local AUTO_SELL  = true    -- jual otomatis kalau ikan di tas >= SELL_AT
 local SELL_AT    = 30
 
-local fst = { status = "idle", casts = 0, catches = 0 }
+local FISH_DELAY = 0.1   -- jeda klik reel & antar lemparan (detik), diatur slider
+local fst = { status = "idle", casts = 0, catches = 0, fail = 0 }
 local sumStats = { status = "idle", cp = "-", rounds = 0 }
 local sellStats = { status = "idle", sold = 0 }
 local fishRun, fishOn = 0, false
@@ -239,45 +240,57 @@ local function fishLoop(id)
             end
             if not equipRod() then fst.status = "rod tidak ketemu"; sl(2); return end
 
-            -- tunggu state kosong (lemparan sebelumnya selesai)
-            local t0 = os.clock()
-            while STATE_ATTR and LP:GetAttribute(STATE_ATTR) ~= nil and os.clock() - t0 < 25 do
-                if not sl(0.2) then return end
+            -- bersihkan sisa lemparan sebelumnya lewat remote (tanpa nunggu animasi)
+            if STATE_ATTR and LP:GetAttribute(STATE_ATTR) ~= nil and not ctrl._reel then
+                pcall(ctrl._invoke, ctrl, "cancel")
+                if not sl(0.1) then return end
             end
-            if STATE_ATTR and LP:GetAttribute(STATE_ATTR) ~= nil then pcall(ctrl._cancelCharge, ctrl) end
 
             local before = leader("Tarikan")
+
+            -- CHARGE langsung ke remote: kirim seed, hitung power sendiri, tanpa UI
             fst.status = "charge"
-            ctrl:_use()
-            if ctrl._charge then
+            local seed = math.random(1, 999999)
+            local startT = workspace:GetServerTimeNow()
+            if ctrl._chargeSignal then pcall(function() ctrl._chargeSignal:Fire(seed) end) end
+            if okB then
                 local tc = os.clock()
-                while ctrl._charge and os.clock() - tc < 4 do
-                    local ch = ctrl._charge
-                    if okB and ch then
-                        local okp, p = pcall(ChargeBar.Power, ch.start, ch.seed, CfgFish.Charge)
-                        if okp and type(p) == "number" and p >= POWER then break end
-                    end
+                while os.clock() - tc < 4 do
+                    local okp, p = pcall(ChargeBar.Power, startT, seed, CfgFish.Charge)
+                    if okp and type(p) == "number" and p >= POWER then break end
                     task.wait()
                 end
-                fst.status = "lempar"
-                ctrl:_release()
+            end
+
+            -- CAST langsung lewat remote game (argumen valid dari controller)
+            fst.status = "lempar"
+            local target = ctrl:_target(CfgFish.CastDistance)
+            if not target then fst.status = "karakter belum ada"; sl(1); return end
+            local okCast = ctrl:_invoke("cast", target)
+            if not okCast then
+                fst.fail += 1
+                fst.status = "cast ditolak"
+                sl(math.max(FISH_DELAY, 0.3))
+                return
             end
             fst.casts += 1
 
+            -- tunggu gigitan (ctrl._reel diisi oleh game saat ikan menggigit)
             fst.status = "nunggu gigitan"
             local tb = os.clock()
             while not ctrl._reel and os.clock() - tb < BITE_MAX do
-                if not sl(0.1) then return end
+                task.wait()
+                if not alive() then return end
             end
             if ctrl._reel then
                 fst.status = "reel"
                 local tr = os.clock()
                 while ctrl._reel and os.clock() - tr < REEL_MAX do
                     pcall(ctrl._click, ctrl)
-                    if not sl(CLICK_DELAY) then return end
+                    if not sl(FISH_DELAY) then return end
                 end
             end
-            sl(CYCLE_DELAY)
+            sl(FISH_DELAY)
             if leader("Tarikan") > before then fst.catches += 1 end
         end)
         if not ok then
@@ -468,12 +481,47 @@ cFish:Input({
         if n then POWER = math.clamp(n, 0.5, 1); N("Power", tostring(POWER), "#50C864") end
     end,
 })
-cFish:Input({
-    Title = "Jeda klik reel (detik)", Value = tostring(CLICK_DELAY), Placeholder = "0.15", ButtonText = "Set", id = "g19_click",
-    Callback = function(v) local n = tonumber(v); if n then CLICK_DELAY = math.max(0.05, n) end end,
+-- Delay: slider (1 = 0.01 detik) + kotak angka (detik), saling sinkron
+local sliderObj, inputObj
+local syncing = false
+local function fmt(n) return string.format("%.2f", n) end
+local function push(obj, val)
+    if not obj then return end
+    syncing = true
+    for _, m in ipairs({ "SetValue", "Set", "SetText" }) do
+        if type(obj[m]) == "function" then
+            if pcall(obj[m], obj, val) then break end
+        end
+    end
+    syncing = false
+end
+local function setDelay(v, from)
+    if syncing then return end
+    if type(v) == "table" then v = v[1] end
+    local n = tonumber(v)
+    if not n then return end
+    if from == "slider" then n = n / 100 end
+    n = math.clamp(math.floor(n * 100 + 0.5) / 100, 0.01, 5)
+    FISH_DELAY = n
+    if from == "slider" then push(inputObj, fmt(n))
+    elseif from == "input" then push(sliderObj, math.floor(n * 100 + 0.5)) end
+end
+local okS, s = pcall(function()
+    return cFish:Slider({
+        Title = "Delay slider (1 = 0.01 detik, 500 = 5 detik)", id = "g19_delay",
+        Min = 1, Max = 500, Default = 10, Value = 10,
+        Step = 1, Increment = 1, Suffix = "",
+        Callback = function(v) setDelay(v, "slider") end,
+    })
+end)
+if okS then sliderObj = s end
+inputObj = cFish:Input({
+    Title = "Delay manual detik (0.01 - 5)", Value = fmt(FISH_DELAY), Placeholder = "0.10", ButtonText = "Set",
+    id = "g19_delayInput",
+    Callback = function(v) setDelay(v, "input") end,
     OnButton = function(v)
-        local n = tonumber(v)
-        if n then CLICK_DELAY = math.max(0.05, n); N("Klik reel", CLICK_DELAY .. " detik", "#50C864") end
+        setDelay(v, "input")
+        N("Delay", fmt(FISH_DELAY) .. " detik", "#50C864")
     end,
 })
 
@@ -571,7 +619,7 @@ task.spawn(function()
         task.wait(0.3)
         pcall(function()
             stLbl:SetText("Fishing: " .. fst.status ..
-                "\nLempar: " .. fst.casts .. "   Dapat: " .. fst.catches ..
+                "\nLempar: " .. fst.casts .. "   Dapat: " .. fst.catches .. "   Gagal: " .. fst.fail ..
                 "\nIkan di tas: " .. fishCount() .. "   Tarikan: " .. leader("Tarikan") ..
                 "\nJual: " .. sellStats.status .. "  (" .. sellStats.sold .. "x)" ..
                 "\nCoins: " .. leader("Coins") ..
