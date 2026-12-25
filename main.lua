@@ -23,6 +23,7 @@ local Games = {
     [79724399792884] = "games/game19.lua", -- Mount Forgotten 
     [98269685962263] = "games/game25.lua",  -- Mount Nongs
     [121864768012064] = "games/game26.lua",  -- Fish It
+    [137921740887571] = "games/game27.lua", -- Ugc
 }    
 
 local path = Games[game.PlaceId]
