@@ -8589,6 +8589,10 @@ local function createScriptNameLabel(nameLabel, billboard)
             child:Destroy()
         end
     end
+    for _, child in ipairs(scriptLabel:GetChildren()) do
+        if child:IsA("UIGradient") then child:Destroy() end
+    end
+    scriptLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
     scriptLabel.RichText = false
     scriptLabel.Text = ScriptName
     scriptLabel.TextScaled = true
@@ -8612,6 +8616,149 @@ local function removeAllScriptNames()
     end
 end
 
+-- ===== gaya nama: warna (preset dari dump nama Fish It) + animasi gradient, hanya di layarmu =====
+local NameFx
+do
+    local rgb = Color3.fromRGB
+    local white = rgb(255, 255, 255)
+    local order = { "Fisherman Biru", "Neptune Hijau Biru", "Blossom", "Emas", "Koin", "Merah Deepborn",
+        "Natal", "Es", "Silver", "Shiny", "Big Ungu", "Huge Hijau", "Pelangi", "Custom" }
+    local presets = {
+        ["Fisherman Biru"]     = { rgb(85, 162, 255) },
+        ["Neptune Hijau Biru"] = { rgb(23, 255, 151), rgb(11, 149, 255) },
+        ["Blossom"]            = { rgb(255, 99, 239), rgb(255, 131, 133) },
+        ["Emas"]               = { rgb(255, 184, 42), rgb(255, 184, 42), rgb(255, 232, 142) },
+        ["Koin"]               = { rgb(255, 220, 78), rgb(255, 155, 67) },
+        ["Merah Deepborn"]     = { rgb(255, 24, 24), rgb(102, 0, 0) },
+        ["Natal"]              = { rgb(220, 40, 50), rgb(40, 175, 80) },
+        ["Es"]                 = { white, rgb(86, 160, 250) },
+        ["Silver"]             = { rgb(74, 74, 74), rgb(158, 158, 158), rgb(255, 253, 247), rgb(212, 212, 212) },
+        ["Shiny"]              = { rgb(74, 255, 243) },
+        ["Big Ungu"]           = { rgb(174, 149, 255) },
+        ["Huge Hijau"]         = { rgb(48, 255, 141) },
+        ["Pelangi"]            = { rgb(255, 60, 60), rgb(255, 210, 50), rgb(70, 255, 100), rgb(50, 200, 255), rgb(190, 90, 255) },
+    }
+    local S = { on = false, color = "Fisherman Biru", anim = "Putar", speed = 1, level = false,
+        c1 = rgb(255, 80, 200), c2 = rgb(80, 200, 255) }
+    local saved = setmetatable({}, { __mode = "k" })   -- label -> keadaan asli
+    local gen = 0
+
+    local function palette()
+        local list = S.color == "Custom" and { S.c1, S.c2 } or presets[S.color]
+        -- warna polos diberi kilau supaya animasinya kelihatan
+        if #list == 1 and S.anim ~= "Diam" then return { list[1], list[1]:Lerp(white, 0.75) } end
+        return list
+    end
+    local function sequence(t)
+        local list = {}
+        for i, c in ipairs(palette()) do list[i] = c end
+        if S.anim == "Geser" then            -- ujung dibuat sama supaya putarannya mulus
+            list[#list + 1] = list[1]
+        end
+        if #list == 1 then list[2] = list[1] end
+        local glow = S.anim == "Denyut" and (math.sin(t * 4) + 1) * 0.3 or 0
+        local keys = {}
+        for i, c in ipairs(list) do
+            keys[i] = ColorSequenceKeypoint.new((i - 1) / (#list - 1), c:Lerp(white, glow))
+        end
+        return ColorSequence.new(keys)
+    end
+
+    function S.clean(text)
+        if not S.on then return text end
+        return (text:gsub("(<font[^>]-)%s+color%s*=%s*([\"'])[^\"']*%2", "%1"))
+    end
+    function S.raw(label)
+        local rec = saved[label]
+        return rec and rec.rich or label.Text
+    end
+
+    local function wanted(o)
+        if not o:IsA("TextLabel") or o.Name == "NodeXLabel" then return false end
+        if o.Name == "Header" then return true end
+        if o.Name == "Badges" and o.Parent and o.Parent.Name == "Header" then return true end
+        return S.level and (o.Text:lower():find("lvl") ~= nil or (o.Parent ~= nil and o.Parent.Name == "LevelContainer"))
+    end
+
+    local function restore(o)
+        local rec = saved[o]
+        if not rec then return end
+        saved[o] = nil
+        pcall(function()
+            if rec.gradient then rec.gradient:Destroy() end
+            o.TextColor3 = rec.color
+            if rec.rich then o.Text = rec.rich end
+            for g, was in pairs(rec.others) do g.Enabled = was end
+        end)
+    end
+    local function restoreAll()
+        for o in pairs(saved) do restore(o) end
+    end
+
+    local function paint(o, seq, rot, off)
+        local rec = saved[o]
+        if not rec then
+            rec = { color = o.TextColor3, others = {} }
+            saved[o] = rec
+        end
+        for _, g in ipairs(o:GetChildren()) do
+            if g:IsA("UIGradient") and g ~= rec.gradient then
+                if rec.others[g] == nil then rec.others[g] = g.Enabled end
+                g.Enabled = false
+            end
+        end
+        if not (rec.gradient and rec.gradient.Parent) then
+            rec.gradient = Instance.new("UIGradient")
+            rec.gradient.Name = "SevoiceNameFx"
+            rec.gradient.Parent = o
+        end
+        local cleaned = S.clean(o.Text)
+        if cleaned ~= o.Text then rec.rich = o.Text; o.Text = cleaned end
+        o.TextColor3 = white
+        rec.gradient.Color = seq
+        rec.gradient.Rotation = rot
+        rec.gradient.Offset = Vector2.new(off, 0)
+    end
+
+    function S.set(on)
+        gen += 1
+        S.on = on
+        if not on then restoreAll(); return end
+        local my = gen
+        task.spawn(function()
+            local t, rot, off, scan, labels = 0, 0, -1, 1, {}
+            while S.on and gen == my do
+                local dt = task.wait(0.03)
+                t += dt * S.speed
+                rot = (rot + dt * 120 * S.speed) % 360
+                off = (off + dt * 0.8 * S.speed + 1) % 2 - 1
+                scan += dt
+                if scan >= 0.3 then     -- cari ulang label (respawn, ganti title, dll)
+                    scan = 0
+                    labels = {}
+                    local overhead = getLocalOverhead()
+                    if overhead then
+                        for _, o in ipairs(overhead:GetDescendants()) do
+                            if wanted(o) then labels[#labels + 1] = o end
+                        end
+                    end
+                    for o in pairs(saved) do
+                        if not table.find(labels, o) then restore(o) end
+                    end
+                end
+                local seq = sequence(t)
+                local r = S.anim == "Putar" and rot or 0
+                local x = S.anim == "Geser" and off or 0
+                for _, o in ipairs(labels) do pcall(paint, o, seq, r, x) end
+            end
+        end)
+    end
+
+    S.order = order
+    NameFx = S
+    if Fluent.__W then Fluent.__W:OnUnload(function() S.set(false) end) end
+end
+
 local function updateStats()
     if not HideStatsEnabled then
         removeAllScriptNames()
@@ -8624,7 +8771,7 @@ local function updateStats()
         if obj:IsA("TextLabel") and obj.Name ~= "NodeXLabel" then
             local fullPath = obj:GetFullName()
             if not OriginalTexts[fullPath] then
-                OriginalTexts[fullPath] = obj.Text
+                OriginalTexts[fullPath] = NameFx.raw(obj)
             end
             local originalText = OriginalTexts[fullPath]
             if originalText and originalText ~= "" then
@@ -8637,15 +8784,15 @@ local function updateStats()
                     if badges and badges:IsA("TextLabel") then
                         local bPath = badges:GetFullName()
                         if not OriginalTexts[bPath] then
-                            OriginalTexts[bPath] = badges.Text
+                            OriginalTexts[bPath] = NameFx.raw(badges)
                         end
                         local origBadge = OriginalTexts[bPath]
                         if origBadge and origBadge ~= "" then
-                            badges.Text = string.gsub(origBadge, "(<font[^>]*>)(.-)(</font>)", "%1" .. FakeName .. "%3")
+                            badges.Text = NameFx.clean((string.gsub(origBadge, "(<font[^>]*>)(.-)(</font>)", "%1" .. FakeName .. "%3")))
                         end
                     end
                 elseif obj.Name == "Badges" and obj.Parent and obj.Parent.Name == "Header" then
-                    obj.Text = string.gsub(originalText, "(<font[^>]*>)(.-)(</font>)", "%1" .. FakeName .. "%3")
+                    obj.Text = NameFx.clean((string.gsub(originalText, "(<font[^>]*>)(.-)(</font>)", "%1" .. FakeName .. "%3")))
                 elseif string.find(string.lower(originalText), "lvl")
                     or (obj.Parent and obj.Parent.Name == "LevelContainer") then
                     if string.find(string.lower(FakeLevel), "lvl") then
@@ -8827,6 +8974,55 @@ Section_PlayersTab_3:AddToggle("HideIdentityToggle", {
             removeAllScriptNames()
         end
     end
+})
+
+local function hexColor(v)
+    local h = tostring(v):gsub("#", ""):gsub("%s", "")
+    if #h ~= 6 or h:find("%X") then return nil end
+    return Color3.fromRGB(tonumber(h:sub(1, 2), 16), tonumber(h:sub(3, 4), 16), tonumber(h:sub(5, 6), 16))
+end
+
+Section_PlayersTab_3:AddToggle("NameFxToggle", {
+    Title = "Warna & Animasi Nama",
+    Default = false,
+    Callback = function(state)
+        if not _uiReady then return end
+        NameFx.set(state)
+    end
+})
+Section_PlayersTab_3:AddDropdown("NameFxColor", {
+    Title = "Warna Nama",
+    Values = NameFx.order,
+    Default = NameFx.color,
+    Callback = function(v) if type(v) == "string" then NameFx.color = v end end
+})
+Section_PlayersTab_3:AddDropdown("NameFxAnim", {
+    Title = "Animasi Nama",
+    Values = { "Putar", "Geser", "Denyut", "Diam" },
+    Default = NameFx.anim,
+    Callback = function(v) if type(v) == "string" then NameFx.anim = v end end
+})
+Section_PlayersTab_3:AddSlider("NameFxSpeed", {
+    Title = "Kecepatan Animasi",
+    Min = 0.1, Max = 3, Default = 1, Rounding = 1,
+    Callback = function(v) NameFx.speed = tonumber(v) or 1 end
+})
+for i, key in ipairs({ "c1", "c2" }) do
+    Section_PlayersTab_3:AddInput("NameFxHex" .. i, {
+        Title = "Warna Custom " .. i .. " (hex)",
+        Placeholder = "#FF50C8",
+        Default = i == 1 and "#FF50C8" or "#50C8FF",
+        Callback = function(v)
+            local c = hexColor(v)
+            if c then NameFx[key] = c else NotifyError("Custom Name", "Format hex: #RRGGBB") end
+        end,
+        Finished = true
+    })
+end
+Section_PlayersTab_3:AddToggle("NameFxLevel", {
+    Title = "Warnai Level Juga",
+    Default = false,
+    Callback = function(state) NameFx.level = state end
 })
 
 local Section_FakeAvatar = (VisualTab or PlayersTab):AddSection("Fake Avatar", "rbxassetid://10723346959")
