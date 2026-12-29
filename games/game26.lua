@@ -1976,6 +1976,9 @@ local function getPlayerEquippedRodData()
 end
 
 local function ensureRodEquipped(force)
+    -- Selama mining, fitur lain tidak boleh memaksa pegang rod
+    if os.clock() < (_G.QH_MiningHoldUntil or 0) then return false end
+
     local lp = Players.LocalPlayer
     local char = lp and lp.Character
     if not char then return false end
@@ -25997,12 +26000,26 @@ if MainTab then
         end
 
         local function ensurePickaxeEquipped()
+            -- Kunci rod; diperpanjang tiap kali dipanggil, lepas sendiri kalau thread mati
+            _G.QH_MiningHoldUntil = os.clock() + 45
+
             local axeUUID, axeCat = getPickaxeEntry()
-            local equipItem = Events.equipItem or Events.equipItemRemote or GetServerRemote("RE/EquipItem") or GetServerRemote("RF/EquipItem")
-            if axeUUID and equipItem then
+            local char = LocalPlayer and LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not char or not hum then return false end
+
+            local function isHoldingPickaxe()
+                local held = char:FindFirstChildOfClass("Tool")
+                if held and isPickaxeName(held.Name) then return true end
                 local rep = GetPlayerDataReplion()
-                local curEq = rep and rep:Get("EquippedId")
-                if curEq ~= axeUUID then
+                return axeUUID ~= nil and rep ~= nil and rep:Get("EquippedId") == axeUUID
+            end
+            if isHoldingPickaxe() then return true end
+
+            if axeUUID then
+                local slot = findHotbarSlotByUUID(axeUUID)
+                local equipItem = Events.equipItem or Events.equipItemRemote or GetServerRemote("RE/EquipItem") or GetServerRemote("RF/EquipItem")
+                if not slot and equipItem then
                     pcall(function()
                         if equipItem:IsA("RemoteEvent") then
                             equipItem:FireServer(axeUUID, axeCat or "Items")
@@ -26010,33 +26027,35 @@ if MainTab then
                             equipItem:InvokeServer(axeUUID, axeCat or "Items")
                         end
                     end)
-                    task.wait(0.22)
+                    local t0 = os.clock()
+                    while not slot and os.clock() - t0 < 1.5 do
+                        task.wait(0.1)
+                        slot = findHotbarSlotByUUID(axeUUID)
+                    end
+                end
+
+                local reHotbar = Events.equipToolRemote or Events.equip or GetServerRemote("RE/EquipToolFromHotbar")
+                if slot and reHotbar then
+                    pcall(function() reHotbar:FireServer(slot) end)
+                    local t0 = os.clock()
+                    while not isHoldingPickaxe() and os.clock() - t0 < 1 do
+                        task.wait(0.08)
+                    end
                 end
             end
 
-            local reHotbar = Events.equipToolRemote or Events.equip or GetServerRemote("RE/EquipToolFromHotbar")
-            local char = LocalPlayer and LocalPlayer.Character
-            local held = char and char:FindFirstChildOfClass("Tool")
-            if not (held and isPickaxeName(held.Name)) then
-                local bp = LocalPlayer and LocalPlayer:FindFirstChild("Backpack")
-                local hum = char and char:FindFirstChildOfClass("Humanoid")
-                if bp and hum then
-                    local tool = findPickaxeTool()
-                    if tool and tool.Parent == bp then
-                        pcall(function() hum:EquipTool(tool) end)
-                        task.wait(0.14)
-                    end
-                end
-                held = char and char:FindFirstChildOfClass("Tool")
-                if reHotbar and not (held and isPickaxeName(held.Name)) then
-                    pcall(function() reHotbar:FireServer(1) end)
-                    task.wait(0.14)
+            if not isHoldingPickaxe() then
+                local tool = findPickaxeTool()
+                if tool and tool.Parent ~= char then
+                    pcall(function() hum:EquipTool(tool) end)
+                    task.wait(0.15)
                 end
             end
-            return (findPickaxeTool() ~= nil) or (axeUUID ~= nil)
+            return isHoldingPickaxe()
         end
 
         local function restoreFishingRodAfterMining(rodSnap)
+            _G.QH_MiningHoldUntil = 0
             local equipItem = Events.equipItem or Events.equipItemRemote or GetServerRemote("RE/EquipItem") or GetServerRemote("RF/EquipItem")
             local reHotbar = Events.equipToolRemote or Events.equip or GetServerRemote("RE/EquipToolFromHotbar")
 
@@ -26062,7 +26081,8 @@ if MainTab then
                 task.wait(0.25)
             end
             if reHotbar then
-                pcall(function() reHotbar:FireServer(1) end)
+                local rodSlot = targetUUID and findHotbarSlotByUUID(targetUUID) or 1
+                pcall(function() reHotbar:FireServer(rodSlot) end)
                 task.wait(0.2)
             end
 
@@ -26092,6 +26112,7 @@ if MainTab then
 
         local function returnFromMiningSpot(savedCFrame, rodSnap, fishingSnap)
             destroyMiningPlatform()
+            _G.QH_MiningHoldUntil = 0
             if savedCFrame then
                 pcall(function()
                     if LocalPlayer and type(LocalPlayer.RequestStreamAroundAsync) == "function" then
@@ -26358,6 +26379,7 @@ if MainTab then
 
             ensurePickaxeEquipped()
             local heldTool = findPickaxeTool()
+                or (LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool"))
             local char = LocalPlayer and LocalPlayer.Character
             if heldTool and char and heldTool.Parent ~= char then
                 local hum = char:FindFirstChildOfClass("Humanoid")
@@ -33152,23 +33174,56 @@ end
         })
 
         local Section_MiscTab_3 = MiscTab:AddSection("Anti-AFK", "rbxassetid://10734963400")
+        local function simulateActivity()
+            pcall(function()
+                local vu = game:GetService("VirtualUser")
+                vu:CaptureController()
+                vu:ClickButton2(Vector2.new(0, 0))
+            end)
+            pcall(function()
+                local vim = game:GetService("VirtualInputManager")
+                vim:SendKeyEvent(true, Enum.KeyCode.F15, false, game)
+                task.wait(0.05)
+                vim:SendKeyEvent(false, Enum.KeyCode.F15, false, game)
+            end)
+        end
+
+        local function setAntiAFK(value)
+            _G.AntiAFKEnabled = value
+
+            if _G.QH_AntiAFKConn then
+                pcall(function() _G.QH_AntiAFKConn:Disconnect() end)
+                _G.QH_AntiAFKConn = nil
+            end
+            if _G.QH_AntiAFKThread then
+                pcall(function() task.cancel(_G.QH_AntiAFKThread) end)
+                _G.QH_AntiAFKThread = nil
+            end
+
+            -- Matikan handler Idled milik game, lalu pasang handler sendiri
+            local getConns = getconnections or get_signal_cons
+            if getConns then
+                pcall(function()
+                    for _, c in next, getConns(Players.LocalPlayer.Idled) do
+                        if value then c:Disable() else c:Enable() end
+                    end
+                end)
+            end
+            if not value then return end
+
+            _G.QH_AntiAFKConn = Players.LocalPlayer.Idled:Connect(simulateActivity)
+            _G.QH_AntiAFKThread = task.spawn(function()
+                while _G.AntiAFKEnabled do
+                    simulateActivity()
+                    task.wait(60)
+                end
+            end)
+        end
+
         Section_MiscTab_3:AddToggle("Toggle_AntiAFK", {
             Title = "Anti-AFK",
             Default = false,
-            Callback = function(value)
-                if not _uiReady then return end
-                _G.AntiAFKEnabled = value
-                local sange = getconnections or get_signal_cons
-                if sange then
-                    for _, v in next, sange(Players.LocalPlayer.Idled) do
-                        if value then
-                            v:Disable()
-                        else
-                            v:Enable()
-                        end
-                    end
-                end
-            end
+            Callback = setAntiAFK
         })
 
         local Section_DisableNotif = MiscTab:AddSection("Notifications", "rbxassetid://10734963400")
