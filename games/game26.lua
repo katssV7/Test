@@ -257,9 +257,80 @@ end
     local function nullObj() return setmetatable({}, { __index = function() return function() end end }) end
     local nullCard = setmetatable({}, { __index = function() return function() return nullObj() end end })
 
+    -- ===== Save / Auto Load: daftarkan elemen script ke sistem config Sevoice =====
+    local PREFIX = "fish_"
+    local saveOrder, waiting = {}, {}
+
+    local function sameValue(p, v)
+        if p.Type == "Dropdown" then
+            local a, b = namesFrom(p.Value, nil), namesFrom(v, p.Values)
+            table.sort(a); table.sort(b)
+            return table.concat(a, "\0") == table.concat(b, "\0")
+        end
+        return p.Value == v
+    end
+    local function applySaved(p, v)
+        if not sameValue(p, v) then safe(p.SetValue, p, v) end
+    end
+    local function addToConfig(idx, p)
+        local id = PREFIX .. idx
+        local el = { Default = p.Value, proxy = p }
+        if p.Type == "Dropdown" then el.Default = namesFrom(p.Value, nil) end
+        function el:Get()
+            if p.Type == "Dropdown" then return namesFrom(p.Value, nil) end
+            return p.Value
+        end
+        function el:Set(v) applySaved(p, v) end
+        W.Elements[id] = el
+        saveOrder[#saveOrder + 1] = id
+        -- elemen yang dibuat setelah config dimuat
+        if waiting[id] ~= nil then
+            local v = waiting[id]
+            waiting[id] = nil
+            task.defer(applySaved, p, v)
+        end
+    end
+
+    -- Pilihan, angka, dan teks diterapkan dulu; toggle menyusul sesuai urutan dibuat
+    local applyOriginal = W._applyData
+    function W:_applyData(data)
+        local rest, toggles = {}, {}
+        for id, v in pairs(data) do
+            if id:sub(1, #PREFIX) ~= PREFIX then
+                rest[id] = v
+            elseif not self.Elements[id] then
+                waiting[id] = v
+            end
+        end
+        applyOriginal(self, rest)
+        for _, id in ipairs(saveOrder) do
+            local el, v = self.Elements[id], data[id]
+            if el and v ~= nil then
+                if el.proxy.Type == "Toggle" then
+                    toggles[#toggles + 1] = { el.proxy, v }
+                else
+                    applySaved(el.proxy, v)
+                end
+            end
+        end
+        task.spawn(function()
+            task.wait(1)
+            for _, t in ipairs(toggles) do
+                if not self.Alive then return end
+                if not sameValue(t[1], t[2]) then
+                    task.spawn(applySaved, t[1], t[2])
+                    task.wait(0.3)
+                end
+            end
+        end)
+    end
+
     local function makeSection(card)
         local S = {}
-        local function register(idx, proxy) if idx then F.Options[idx] = proxy end end
+        local function register(idx, proxy)
+            if not idx then return end
+            F.Options[idx] = proxy
+        end
         local function fire(proxy, ...)
             safe(proxy.Callback, ...)
             for _, f in ipairs(proxy._changed) do safe(f, ...) end
@@ -285,6 +356,7 @@ end
             p.Set = p.SetValue
             function p:Get() return self.Value end
             register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
             safe(p.Callback, p.Value)            -- Fluent memanggil callback dengan nilai default saat dibuat
             return p
         end
@@ -340,6 +412,7 @@ end
             end
             function p:Get() return self.Value end
             register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
             safe(p.Callback, p.Value)
             return p
         end
@@ -359,6 +432,7 @@ end
             p.Set = p.SetValue
             function p:Get() return self.Value end
             register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
             return p
         end
 
@@ -378,6 +452,7 @@ end
             p.Set = p.SetValue
             function p:Get() return self.Value end
             register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
             safe(p.Callback, p.Value)
             return p
         end
