@@ -1376,24 +1376,76 @@ local function emitNativeFishNotif(id, meta, qty, inv)
     end)
 end
 
--- Suara sukses catch: aturan sama dengan FishingRuntime.Presentation asli game
-_G.QH_PlayCatchSound = function(id)
+-- Suara catch untuk mode blatant. Legit/manual sudah dibunyikan oleh game sendiri.
+-- ID dan volume diambil dari Soundbook game.
+local CATCH_SOUNDS = {
+    Exclaim        = { "rbxassetid://116995490496858", 0.4, 1 },
+    RareExclaim    = { "rbxassetid://116995490496858", 0.4, 1.2 },
+    Catch          = { "rbxassetid://83860556266817", 0.5, 1 },
+    RareCatch      = { "rbxassetid://121577274659676", 0.4, 1 },
+    SuperRareCatch = { "rbxassetid://87388159598313", 0.5, 1 },
+}
+local soundCache = {}
+
+local function playGameSound(name)
+    local snd = soundCache[name]
+    if not snd then
+        local info = CATCH_SOUNDS[name]
+        snd = Instance.new("Sound")
+        snd.SoundId, snd.Volume, snd.PlaybackSpeed = info[1], info[2], info[3]
+        soundCache[name] = snd
+    end
+    game:GetService("SoundService"):PlayLocalSound(snd)
+end
+
+local function isScriptFishing()
+    if Config.AutoCatch then return false end
+    return (Config.UB and Config.UB.Active)
+        or Config.amblatant
+        or (Config.YTTA and Config.YTTA.Active)
+        or (Config.InstantV2 and Config.InstantV2.Active)
+        or (Config.SmartFish and Config.SmartFish.Active)
+        or (_G.Kaitun and _G.Kaitun.Active)
+end
+
+local function playCatchSounds(id)
+    if not isScriptFishing() then return end
     if os.clock() - (_G.QH_LastCatchSound or 0) < 0.3 then return end
-    _G.QH_LastCatchSound = os.clock()
     local ok, err = pcall(function()
-        local RS = game:GetService("ReplicatedStorage")
-        local iu = require(RS.Shared.ItemUtility)
-        local item = iu.GetItemDataFromItemType("Fish", tonumber(id) or id)
+        local iu = require(game:GetService("ReplicatedStorage").Shared.ItemUtility)
+        local item = iu:GetItemData(tonumber(id) or id)
         local prob = item and (item.Probability or item.ForcedProbability)
         if not prob then return end
-        local name = prob.Chance <= 0.0005 and "SuperRareCatch"
+        _G.QH_LastCatchSound = os.clock()
+        playGameSound(prob.Chance <= 0.01 and "RareExclaim" or "Exclaim")
+        task.wait(0.25)
+        playGameSound(prob.Chance <= 0.0005 and "SuperRareCatch"
             or prob.Chance <= 0.004 and "RareCatch"
-            or "Catch"
-        local snd = require(RS.Shared.Soundbook).Sounds[name]
-        if snd then snd:Play() end
+            or "Catch")
     end)
     if not ok then warn("[QH] suara catch gagal: " .. tostring(err)) end
 end
+
+-- Notifikasi ini membawa ID ikan; RE/FishCaught hanya membawa nama
+task.spawn(function()
+    if _G.QH_CatchSoundConn then
+        pcall(function() _G.QH_CatchSoundConn:Disconnect() end)
+        _G.QH_CatchSoundConn = nil
+    end
+    local remote
+    for _ = 1, 20 do
+        remote = Events.fishNotif or GetServerRemote("RE/ObtainedNewFishNotification")
+        if remote then break end
+        task.wait(1)
+    end
+    if not remote then
+        warn("[QH] suara catch: remote notifikasi ikan tidak ditemukan")
+        return
+    end
+    _G.QH_CatchSoundConn = remote.OnClientEvent:Connect(function(id)
+        task.spawn(playCatchSounds, id)
+    end)
+end)
 
 EnsureFishCaughtNotifHook = function()
     ensureTextNotifBgCleaner()
@@ -1407,8 +1459,6 @@ EnsureFishCaughtNotifHook = function()
             _G.FishCaughtConn = FishCaughtRemote.OnClientEvent:Connect(function(...)
                 local args = { ... }
                 if not IsLocalPlayerCatch(args[1]) then return end
-                local caught = ExtractFishNotifArgs(args)
-                task.spawn(_G.QH_PlayCatchSound, caught and caught[1])
                 task.spawn(function()
                     task.wait(0.08)
                     local parsed = ExtractFishNotifArgs(args)
