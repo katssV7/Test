@@ -1,0 +1,845 @@
+-- ===== unload support: every thread this script starts is tracked so "Unload" can stop all of them =====
+local __SV_REAL_TASK = task
+local __SV_THREADS = setmetatable({}, { __mode = "k" })
+local function __SV_TRACK(th) if type(th) == "thread" then __SV_THREADS[th] = true end; return th end
+local task = setmetatable({
+    spawn = function(f, ...) return __SV_TRACK(__SV_REAL_TASK.spawn(f, ...)) end,
+    defer = function(f, ...) return __SV_TRACK(__SV_REAL_TASK.defer(f, ...)) end,
+    delay = function(t, f, ...) return __SV_TRACK(__SV_REAL_TASK.delay(t, f, ...)) end,
+}, { __index = __SV_REAL_TASK })
+local function __SV_CANCEL_ALL()
+    local me = coroutine.running()
+    for th in pairs(__SV_THREADS) do
+        if th ~= me then pcall(__SV_REAL_TASK.cancel, th) end
+        __SV_THREADS[th] = nil
+    end
+end
+local function _tabPcall(label, fn)   -- error isolation per section (same helper as the original script)
+    local ok, err = pcall(fn)
+    if not ok then warn("[Sevoice] section " .. tostring(label) .. " error: " .. tostring(err)) end
+    return ok, err
+end
+-- Tambalan: CooldownUI bawaan game butuh UIGradient di Frame "Cooldown"
+do
+    local gui = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+    local function patch(f)
+        if f.Name == "Cooldown" and f:IsA("Frame") and not f:FindFirstChild("UIGradient") then
+            Instance.new("UIGradient").Parent = f
+        end
+    end
+    for _, f in ipairs(gui:GetDescendants()) do patch(f) end
+    gui.DescendantAdded:Connect(patch)
+end
+
+-- Sevoice | Fishing Island (game27)
+-- Logic Fish It (v1.0.4.0) dengan UI Sevoice.
+-- Library UI asli (Fluent) dijembatani ke Sevoice UI lewat blok "Jembatan" di bawah.
+-- Tab Configuration Fluent tidak dipakai; simpan/muat setelan lewat tab Settings Sevoice.
+do
+    if not game:IsLoaded() then
+        pcall(function() game.Loaded:Wait() end)
+    end
+    local plrs = game:GetService("Players")
+    if not plrs.LocalPlayer then
+        local t0 = os.clock()
+        repeat task.wait(0.05) until plrs.LocalPlayer or (os.clock() - t0 > 10)
+    end
+end
+
+local Fluent = (function()
+    -- ===== Jembatan Fluent -> Sevoice UI =====
+    -- Logic Fish It memakai API Fluent: Window:AddTab -> Tab:AddSection -> Section:AddToggle/
+    -- AddButton/AddDropdown/AddInput/AddSlider/AddParagraph + Fluent.Options + Fluent:Notify.
+    -- Blok ini meniru API itu di atas Sevoice UI, jadi seluruh logic asli dipakai apa adanya.
+    local BASE = "https://raw.githubusercontent.com/katssV7/Test/refs/heads/main/"
+    -- ui.lua: on some executors (e.g. Medium on PC) callbacks fired by the engine (RunService, AbsoluteSize signals)
+    -- cannot touch GUI objects ("lacking capability Plugin"): the logo / island drag, the island wave and the glass
+    -- animations then do nothing. Patch ui.lua at load time so those updates run from normal threads instead.
+    local UI
+    do
+        local uiSrc = game:HttpGet(BASE .. "ui.lua")
+local function patchUI(s)
+    local function patchOnce(str, old, new)
+        local i, j = str:find(old, 1, true)
+        if not i then return str, false end
+        return str:sub(1, i - 1) .. new .. str:sub(j + 1), true
+    end
+    local alreadyLoops = s:find("__SV_LOOP", 1, true) ~= nil   -- helpers already inserted by an earlier patch
+
+    local HELPER = [==[
+local __SV_G = (getgenv and getgenv()) or _G
+if __SV_G.__SV_FITST then __SV_G.__SV_FITST.alive = false end
+local __SV_FITS, __SV_FITST = {}, { alive = true }
+__SV_G.__SV_FITST = __SV_FITST
+-- Some executors run engine-fired callbacks (RunService / property-changed signals) with too few capabilities,
+-- so GUI writes inside them fail (drag of the logo/island, wave, spinners). Drive them from normal threads instead.
+local function __SV_LOOP(fn)
+    if not (task and task.spawn and task.wait) then   -- very old executor: keep the original behaviour
+        return game:GetService("RunService").Heartbeat:Connect(function(...) pcall(fn, ...) end)
+    end
+    local h = { alive = true, Connected = true }
+    function h:Disconnect() self.alive = false; self.Connected = false end
+    task.spawn(function()
+        while h.alive do
+            local dt = task.wait()
+            if not h.alive then break end
+            pcall(fn, dt)
+        end
+    end)
+    return h
+end
+local __SV_HB, __SV_RS = __SV_LOOP, __SV_LOOP
+task.spawn(function()   -- card height follows its content (replaces the AbsoluteSize signal where that signal is blocked)
+    while __SV_FITST.alive do
+        task.wait(0.2)
+        for i = #__SV_FITS, 1, -1 do
+            local e = __SV_FITS[i]
+            local okIn, inside = pcall(function() return e[2]:IsDescendantOf(game) end)
+            if okIn and inside then pcall(e[1]) else table.remove(__SV_FITS, i) end   -- drop cards of a destroyed UI
+        end
+    end
+end)
+]==]
+    local DRAG_END = "\n        W.Conns[#W.Conns + 1] = UIS.InputEnded:Connect(function(i)\n            if active and (i == active or (active.UserInputType == Enum.UserInputType.MouseButton1 and i.UserInputType == Enum.UserInputType.MouseButton1)) then active = nil end\n        end)"
+    local DRAG_BODY = "(function()\n            if active then onMove(cur() - startIn) end\n        end)"
+    local V1_HELPERS = 'local function __SV_HB(fn) return RunService.Heartbeat:Connect(function(...) pcall(fn, ...) end) end\nlocal function __SV_RS(fn) return RunService.RenderStepped:Connect(function(...) pcall(fn, ...) end) end\n'
+    local FIT_OLD = "local function fit() img.Size = UDim2.new(1, 0, 0, wrap.AbsoluteSize.Y / math.max(G3.scale.Scale, 0.01)) end"
+    local FIT_NEW = "local function fit() pcall(function() img.Size = UDim2.new(1, 0, 0, wrap.AbsoluteSize.Y / math.max(G3.scale.Scale, 0.01)) end) end"
+    local SIG_OLD = 'wrap:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)'
+    local SIG_NEW = 'wrap:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit); __SV_FITS[#__SV_FITS + 1] = { fit, wrap }'
+
+    local v1 = s:find("__SV_HB", 1, true) ~= nil
+    if alreadyLoops then
+        -- nothing to insert
+    elseif v1 then
+        s = patchOnce(s, V1_HELPERS, HELPER)
+        s = patchOnce(s, "__SV_RS" .. DRAG_BODY, "__SV_RS" .. DRAG_BODY .. DRAG_END)
+    else
+        s = patchOnce(s, "RunService.RenderStepped:Connect" .. DRAG_BODY, "RunService.RenderStepped:Connect" .. DRAG_BODY .. DRAG_END)
+        s = s:gsub("RunService%.Heartbeat:Connect%(", "__SV_HB(")
+        s = s:gsub("RunService%.RenderStepped:Connect%(", "__SV_RS(")
+        local RS_LINE = 'local RunService    = game:GetService("RunService")\n'
+        s = patchOnce(s, RS_LINE, RS_LINE .. HELPER)
+        s = patchOnce(s, FIT_OLD, FIT_NEW)
+    end
+    if not alreadyLoops then s = patchOnce(s, SIG_OLD, SIG_NEW) end
+    -- Unload must also stop the card-height loop
+    if not s:find("__SV_STOPFITS", 1, true) then
+        s = patchOnce(s, "function W:Destroy()\n        self.Alive = false\n", "function W:Destroy()\n        self.Alive = false\n        pcall(function() __SV_FITST.alive = false end) -- __SV_STOPFITS\n")
+    end
+    return s
+end
+        local okPatch, patched = pcall(patchUI, uiSrc)
+        local chunk = okPatch and loadstring(patched)
+        if chunk then
+            local okRun, res = pcall(chunk)
+            if okRun and res then UI = res end
+        end
+        if not UI then UI = loadstring(uiSrc)() end   -- fall back to the untouched library
+    end
+    local W = UI:CreateWindow({
+        Title     = "Sevoice",
+        Version   = "v1.0",
+        Game      = "Fishing Island",
+        Folder    = "Sevoice/FishingIsland",
+        ToggleKey = Enum.KeyCode.RightControl,
+    })
+    local F = { Options = {}, __W = W, __live = false }
+    F.__home = W:AddPage({ Name = "Home", Icon = "house" })
+
+    -- satu halaman per tab asli; daftar tab di sidebar Sevoice bisa di-scroll
+    local ICONS = {
+        Info = "info", Players = "users", Kaitun = "bot", Automation = "settings", ["Auto Fishing"] = "fish",
+        Teleport = "map-pin", Shop = "shopping-cart", Trade = "repeat", ["Trade Plaza"] = "store", Clan = "shield",
+        Event = "calendar", Misc = "wrench", Quest = "scroll", Visual = "eye", Webhook = "webhook",
+    }
+
+    local function safe(fn, ...)
+        if type(fn) ~= "function" then return end
+        local ok, err = pcall(fn, ...)
+        if not ok then warn("[Sevoice] callback error: " .. tostring(err)) end
+    end
+    local function esc(s) return (tostring(s or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")) end
+
+    -- ===== Unload (button in Settings): stop everything the script started, restore the game, then the UI goes away =====
+    local __origState = {}
+    pcall(function()
+        local lp0 = game:GetService("Players").LocalPlayer
+        local hum0 = lp0.Character and lp0.Character:FindFirstChildOfClass("Humanoid")
+        local cam0 = workspace.CurrentCamera
+        if hum0 then
+            __origState.WalkSpeed, __origState.JumpPower = hum0.WalkSpeed, hum0.JumpPower
+            __origState.JumpHeight, __origState.UseJumpPower = hum0.JumpHeight, hum0.UseJumpPower
+        end
+        if cam0 then __origState.FOV = cam0.FieldOfView end
+    end)
+    local function unloadAll()
+        if F.__unloading then return end
+        F.__unloading = true
+        F.__live = false
+        -- 1) every active toggle goes OFF through its own callback (same as switching it off by hand)
+        for _, p in pairs(F.Options) do
+            if type(p) == "table" and p.Type == "Toggle" and p.Value == true then
+                p.Value = false
+                __SV_REAL_TASK.spawn(function()   -- a callback may yield: never block the unload
+                    safe(p.Callback, false)
+                    for _, f in ipairs(p._changed or {}) do safe(f, false) end
+                end)
+            end
+        end
+        __SV_REAL_TASK.wait(0.8)   -- let those callbacks finish their own cleanup
+        -- 2) stop every thread this script created (loops, delayed calls)
+        __SV_CANCEL_ALL()
+        -- 3) remove what the script added to the game and give the camera / character back
+        pcall(function() game:GetService("RunService"):UnbindFromRenderStep("QH_FreeCam") end)
+        pcall(function()
+            local lp = game:GetService("Players").LocalPlayer
+            local cam = workspace.CurrentCamera
+            local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+            if cam then
+                cam.CameraType = Enum.CameraType.Custom
+                if hum then cam.CameraSubject = hum end
+                if __origState.FOV then cam.FieldOfView = __origState.FOV end
+            end
+            if hum then
+                if __origState.WalkSpeed then hum.WalkSpeed = __origState.WalkSpeed end
+                if __origState.UseJumpPower ~= nil then hum.UseJumpPower = __origState.UseJumpPower end
+                if __origState.JumpPower then hum.JumpPower = __origState.JumpPower end
+                if __origState.JumpHeight then hum.JumpHeight = __origState.JumpHeight end
+            end
+        end)
+        local roots = { workspace }
+        pcall(function() roots[#roots + 1] = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+        pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+        pcall(function() if gethui then roots[#roots + 1] = gethui() end end)
+        local n = 0
+        for _, root in ipairs(roots) do
+            local okD, list = pcall(function() return root:GetDescendants() end)
+            if okD then
+                for _, d in ipairs(list) do
+                    n = n + 1
+                    if n % 4000 == 0 then __SV_REAL_TASK.wait() end
+                    local nm = d.Name
+                    if (nm:sub(1, 7) == "Sevoice" and d ~= W) or nm:sub(1, 3) == "QH_" then
+                        if d:IsA("ScreenGui") or d:IsA("BillboardGui") or d:IsA("Highlight") or d:IsA("BodyMover") or d:IsA("BodyGyro")
+                            or d:IsA("BodyVelocity") or d:IsA("BodyPosition") or d:IsA("Attachment") or d:IsA("Beam") then
+                            pcall(function() d:Destroy() end)
+                        end
+                    end
+                end
+            end
+        end
+        pcall(function() local g = (getgenv and getgenv()) or _G; g.__SevoiceFishingIsland = nil end)
+    end
+    W:OnUnload(function() __SV_REAL_TASK.spawn(unloadAll) end)   -- run in the background so the window disappears at once
+
+
+    -- nilai dropdown multi: array + dict sekaligus, supaya cocok dengan kode yang pakai ipairs maupun pairs
+    local function hybrid(arr)
+        local t = {}
+        for _, n in ipairs(arr or {}) do t[#t + 1] = n; t[n] = true end
+        return t
+    end
+    local function namesFrom(v, values)
+        local out = {}
+        if type(v) == "table" then
+            if #v > 0 then
+                for _, n in ipairs(v) do out[#out + 1] = n end
+            else
+                for k, on in pairs(v) do if on == true and type(k) == "string" then out[#out + 1] = k end end
+            end
+        elseif type(v) == "number" and values and values[v] then out[1] = values[v]
+        elseif type(v) == "string" and v ~= "" then out[1] = v end
+        return out
+    end
+
+    -- kartu "kosong" untuk tab Configuration (Sevoice sudah punya Settings sendiri)
+    local function nullObj() return setmetatable({}, { __index = function() return function() end end }) end
+    local nullCard = setmetatable({}, { __index = function() return function() return nullObj() end end })
+
+    -- ===== Save / Auto Load: daftarkan elemen script ke sistem config Sevoice =====
+    local PREFIX = "fish_"
+    local saveOrder, waiting = {}, {}
+
+    local function sameValue(p, v)
+        if p.Type == "Dropdown" then
+            local a, b = namesFrom(p.Value, nil), namesFrom(v, p.Values)
+            table.sort(a); table.sort(b)
+            return table.concat(a, "\0") == table.concat(b, "\0")
+        end
+        return p.Value == v
+    end
+    local function applySaved(p, v)
+        if not sameValue(p, v) then safe(p.SetValue, p, v) end
+    end
+    local function addToConfig(idx, p)
+        local id = PREFIX .. idx
+        local el = { Default = p.Value, proxy = p }
+        if p.Type == "Dropdown" then el.Default = namesFrom(p.Value, nil) end
+        function el:Get()
+            if p.Type == "Dropdown" then return namesFrom(p.Value, nil) end
+            return p.Value
+        end
+        function el:Set(v) applySaved(p, v) end
+        W.Elements[id] = el
+        saveOrder[#saveOrder + 1] = id
+        -- elemen yang dibuat setelah config dimuat
+        if waiting[id] ~= nil then
+            local v = waiting[id]
+            waiting[id] = nil
+            task.defer(applySaved, p, v)
+        end
+    end
+
+    -- Pilihan, angka, dan teks diterapkan dulu; toggle menyusul sesuai urutan dibuat
+    local applyOriginal = W._applyData
+    function W:_applyData(data)
+        local rest, toggles = {}, {}
+        for id, v in pairs(data) do
+            if id:sub(1, #PREFIX) ~= PREFIX then
+                rest[id] = v
+            elseif not self.Elements[id] then
+                waiting[id] = v
+            end
+        end
+        applyOriginal(self, rest)
+        for _, id in ipairs(saveOrder) do
+            local el, v = self.Elements[id], data[id]
+            if el and v ~= nil then
+                if el.proxy.Type == "Toggle" then
+                    toggles[#toggles + 1] = { el.proxy, v }
+                else
+                    applySaved(el.proxy, v)
+                end
+            end
+        end
+        task.spawn(function()
+            task.wait(1)
+            for _, t in ipairs(toggles) do
+                if not self.Alive then return end
+                if not sameValue(t[1], t[2]) then
+                    task.spawn(applySaved, t[1], t[2])
+                    task.wait(0.3)
+                end
+            end
+        end)
+    end
+
+    local function makeSection(card)
+        local S = {}
+        local function register(idx, proxy)
+            if not idx then return end
+            F.Options[idx] = proxy
+        end
+        local function fire(proxy, ...)
+            safe(proxy.Callback, ...)
+            for _, f in ipairs(proxy._changed) do safe(f, ...) end
+        end
+        local function newProxy(kind, cb)
+            return { Type = kind, Callback = cb, _changed = {}, OnChanged = function(self, f) self._changed[#self._changed + 1] = f end }
+        end
+
+        function S:AddToggle(idx, o)
+            o = o or {}
+            local p = newProxy("Toggle", o.Callback)
+            p.Value = o.Default and true or false
+            local obj = card:Toggle({
+                Title = o.Title,
+                Callback = function(v)
+                    if not F.__live then return end
+                    p.Value = v and true or false
+                    fire(p, p.Value)
+                end,
+            })
+            obj:Set(p.Value, true)
+            function p:SetValue(v) self.Value = v and true or false; obj:Set(self.Value, true); fire(self, self.Value) end
+            p.Set = p.SetValue
+            function p:Get() return self.Value end
+            register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
+            safe(p.Callback, p.Value)            -- Fluent memanggil callback dengan nilai default saat dibuat
+            return p
+        end
+
+        function S:AddButton(o)
+            o = o or {}
+            local p = { Type = "Button" }
+            local obj = card:Button({ Title = o.Title, Text = o.Title, Callback = o.Callback })
+            function p:SetTitle(t) pcall(obj.SetText, obj, t) end
+            function p:SetDesc() end
+            function p:Destroy() end
+            return p
+        end
+
+        function S:AddDropdown(idx, o)
+            o = o or {}
+            local values = o.Values or {}
+            local multi = o.Multi == true
+            local p = newProxy("Dropdown", o.Callback)
+            p.Multi, p.Values = multi, values
+            local function setValueField(names)
+                if multi then p.Value = hybrid(names) else p.Value = names[1] end
+            end
+            local obj = card:Dropdown({
+                Title = o.Title, List = values, Multi = multi, Placeholder = "pilih",
+                Callback = function(v)
+                    if not F.__live then return end
+                    setValueField(namesFrom(v, p.Values))
+                    fire(p, p.Value)
+                end,
+            })
+            local init = namesFrom(o.Default, values)
+            if not multi and #init > 1 then init = { init[1] } end
+            obj:Set(multi and init or init[1], true)
+            setValueField(init)
+            function p:SetValue(v)
+                local names = namesFrom(v, self.Values)
+                if not multi and #names > 1 then names = { names[1] } end
+                obj:Set(multi and names or names[1], true)
+                setValueField(names)
+                fire(self, self.Value)
+            end
+            p.Set = p.SetValue
+            function p:SetValues(list)
+                self.Values = list or {}
+                obj:SetList(self.Values)
+                -- pilihan lama yang masih ada dipertahankan
+                local keep = {}
+                for _, n in ipairs(namesFrom(self.Value, nil)) do
+                    for _, x in ipairs(self.Values) do if x == n then keep[#keep + 1] = n; break end end
+                end
+                setValueField(keep)
+            end
+            function p:Get() return self.Value end
+            register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
+            safe(p.Callback, p.Value)
+            return p
+        end
+
+        function S:AddInput(idx, o)
+            o = o or {}
+            local p = newProxy("Input", o.Callback)
+            p.Value = tostring(o.Default or "")
+            local obj = card:Input({
+                Title = o.Title, Value = p.Value, Placeholder = o.Placeholder or "",
+                Callback = function(text)
+                    p.Value = tostring(text or "")
+                    fire(p, p.Value)
+                end,
+            })
+            function p:SetValue(v) self.Value = tostring(v or ""); obj:Set(self.Value, true); fire(self, self.Value) end
+            p.Set = p.SetValue
+            function p:Get() return self.Value end
+            register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
+            return p
+        end
+
+        function S:AddSlider(idx, o)
+            o = o or {}
+            local p = newProxy("Slider", o.Callback)
+            p.Value = tonumber(o.Default) or tonumber(o.Min) or 0
+            local obj = card:Slider({
+                Title = o.Title, Min = o.Min or 0, Max = o.Max or 100, Rounding = o.Rounding or 0, Value = p.Value,
+                Callback = function(v)
+                    if not F.__live then return end
+                    p.Value = tonumber(v) or p.Value
+                    fire(p, p.Value)
+                end,
+            })
+            function p:SetValue(v) self.Value = tonumber(v) or self.Value; obj:Set(self.Value, true); fire(self, self.Value) end
+            p.Set = p.SetValue
+            function p:Get() return self.Value end
+            register(idx, p)
+            if idx and card ~= nullCard then addToConfig(idx, p) end
+            safe(p.Callback, p.Value)
+            return p
+        end
+
+        function S:AddParagraph(o)
+            o = o or {}
+            local p = { Type = "Paragraph", Title = o.Title or "", Content = o.Content or "" }
+            local lbl
+            local function render()
+                local t = (p.Title ~= "" and ("<b>" .. esc(p.Title) .. "</b>") or "")
+                if p.Content ~= "" then t = t .. (t ~= "" and "\n" or "") .. p.Content end
+                if lbl and lbl.SetText then lbl:SetText(t) end
+            end
+            lbl = card:Label({ Text = "", Size = 12, Color = "Text" })
+            render()
+            function p:SetDesc(s) self.Content = tostring(s or ""); render() end
+            p.SetContent, p.SetText, p.Update = p.SetDesc, p.SetDesc, p.SetDesc
+            function p:SetTitle(s) self.Title = tostring(s or ""); render() end
+            function p:Destroy() end
+            return p
+        end
+
+        return S
+    end
+
+    local Tab = {}
+    Tab.__index = Tab
+    function Tab:AddSection(title, _icon)
+        if self._null then return makeSection(nullCard) end
+        -- every section starts closed (click the header to open it); Home is built separately and stays open
+        local card = self._page:AddCard({ Title = title or "Section", Icon = self._icon or "circle", Collapsed = true })
+        return makeSection(card)
+    end
+
+    local Win = {}
+    function Win:AddTab(o)
+        o = o or {}
+        -- no sidebar page for Configuration (Sevoice has its own Settings) and Info (removed)
+        if o.Title == "Configuration" or o.Title == "Info" then return setmetatable({ _null = true }, Tab) end
+        local icon = ICONS[o.Title] or "circle"
+        return setmetatable({ _page = W:AddPage({ Name = o.Title, Icon = icon }), _icon = icon }, Tab)
+    end
+    function Win:SetMinimizeIcon() end
+    function Win:SelectTab() end
+    function Win:Destroy() end
+
+    function F:CreateWindow() return Win end
+    function F:Notify(o)
+        o = o or {}
+        local desc = tostring(o.Content or "")
+        if o.SubContent and o.SubContent ~= "" then desc = desc .. (desc ~= "" and "\n" or "") .. tostring(o.SubContent) end
+        pcall(function()
+            W:Notify({ Title = tostring(o.Title or "Sevoice"), Desc = desc, Color = "#6495ED", Duration = o.Duration or 4 })
+        end)
+    end
+    -- Sevoice punya tab Settings sendiri; manajer config/antarmuka Fluent tidak dipakai
+    F.SaveManager, F.InterfaceManager = nil, nil
+    return F
+end)()
+
+-- ===================== AUTO FISHING: FISHING ISLAND =====================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local SoundService = game:GetService("SoundService")
+local LocalPlayer = Players.LocalPlayer
+
+local Window = Fluent:CreateWindow({ Title = "Sevoice" })
+local FishTab = Window:AddTab({ Title = "Auto Fishing" })
+
+local function notify(text, dur)
+    Fluent:Notify({ Title = "Fishing Island", Content = text, Duration = dur or 5 })
+end
+
+local FS = ReplicatedStorage:WaitForChild("FishingSystem", 15)
+if not FS then
+    warn("[FI] ReplicatedStorage.FishingSystem tidak ditemukan. Jalankan di map Fishing Island.")
+    notify("FishingSystem tidak ditemukan. Jalankan di map Fishing Island.", 8)
+    return
+end
+local function remote(name) return FS:WaitForChild(name, 10) end
+local RE_Cast     = remote("RE/CastReplication")
+local RF_Roll     = remote("RF/RollFishServer")
+local RE_Exclaim  = remote("RE/ReplicateExclaim")
+local RE_Minigame = remote("RE/NotifyMinigameStarted")
+local RE_Cleanup  = remote("RE/CleanupCast")
+local RE_Giver    = remote("RE/FishGiver")
+local RE_FishAnim = remote("RE/BroadcastFishAnimation")
+local RE_Success  = ReplicatedStorage:WaitForChild("FishingCatchSuccess", 10)
+if not (RE_Cast and RF_Roll and RE_Giver) then
+    notify("Remote mancing tidak lengkap. Game mungkin sudah update, dump ulang.", 8)
+    return
+end
+
+local Assets = FS:FindFirstChild("Assets")
+local Casting
+do
+    local modules = FS:FindFirstChild("FishingModules")
+    local m = modules and modules:FindFirstChild("CastingSystem")
+    if m then
+        local ok, res = pcall(require, m)
+        if ok then Casting = res end
+    end
+end
+
+local state = {
+    on = false, gen = 0,
+    rod = nil,
+    rollDelay = 0.4, catchDelay = 1.2, nextDelay = 0.2,
+    sound = true, anim = true,
+    casts = 0, caught = 0, missStreak = 0, lastFish = "-",
+}
+
+-- ---------- suara ----------
+local function playSound(name, volume)
+    if not state.sound or not Assets then return end
+    local folder = Assets:FindFirstChild("Sound")
+    local src = folder and folder:FindFirstChild(name)
+    if not src then return end
+    local s = src:Clone()
+    s.Volume = volume or 0.8
+    s.Parent = SoundService
+    s:Play()
+    game:GetService("Debris"):AddItem(s, 6)
+end
+
+local RARE = { Epic = true, Legendary = true, Mythic = true, Mitos = true, Secret = true, FORGOTTEN = true, Forgotten = true }
+
+-- ---------- animasi ----------
+local tracks, trackAnimator, trackRod, current = {}, nil, nil, nil
+local function stopAnim()
+    if current then pcall(function() current:Stop(0.05) end); current = nil end
+end
+local function findAnimation(name, rigType)
+    local root = Assets and Assets:FindFirstChild("Animations")
+    if not root then return nil end
+    local folders = {}
+    if rigType == Enum.HumanoidRigType.R6 then
+        local rods = root:FindFirstChild("Rods")
+        folders[#folders + 1] = rods and state.rod and rods:FindFirstChild(state.rod) or nil
+        folders[#folders + 1] = root:FindFirstChild("R6")
+    else
+        folders[#folders + 1] = root:FindFirstChild("R15")
+    end
+    folders[#folders + 1] = root:FindFirstChild("Fishing")
+    for _, f in ipairs(folders) do
+        local a = f:FindFirstChild(name)
+        if a then return a end
+    end
+    return nil
+end
+local function playAnim(name, speed)
+    if not state.anim then return end
+    pcall(function()
+        local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        local animator = hum and hum:FindFirstChildOfClass("Animator")
+        if not animator then return end
+        if trackAnimator ~= animator or trackRod ~= state.rod then stopAnim(); tracks, trackAnimator, trackRod = {}, animator, state.rod end
+        local track = tracks[name]
+        if not track then
+            local a = findAnimation(name, hum.RigType)
+            if not a then return end
+            track = animator:LoadAnimation(a)
+            track.Priority = Enum.AnimationPriority.Action
+            tracks[name] = track
+        end
+        stopAnim()
+        current = track
+        track.Looped = name == "PullingAnimation"
+        track:Play(0.05, 1, speed or 1)
+    end)
+end
+-- ---------- rod & posisi lempar ----------
+local function ensureRod()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local held = char:FindFirstChildOfClass("Tool")
+    if not state.rod then
+        if not held then return false end
+        state.rod = held.Name
+    end
+    if held and held.Name == state.rod then return true end
+    local pack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local tool = pack and pack:FindFirstChild(state.rod)
+    if not tool then return false end
+    hum:EquipTool(tool)
+    task.wait(0.15)
+    return tool.Parent == char
+end
+
+local function castPoints()
+    local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    local look = hrp.CFrame.LookVector
+    local dir = Vector3.new(look.X, 0, look.Z)
+    if dir.Magnitude < 0.01 then return nil end
+    dir = dir.Unit
+    local origin = hrp.Position + Vector3.new(0, 1.5, 0) + dir
+    local land, velocity
+    if Casting then
+        pcall(function()
+            land = Casting:GetCastTargetPosition(origin, dir, 100, 100)
+            velocity = Casting:CalculateVelocity(origin, dir, 100, 100)
+        end)
+    end
+    if not land then
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = { LocalPlayer.Character }
+        params.IgnoreWater = false
+        local far = origin + dir * 19
+        local hit = workspace:Raycast(far + Vector3.new(0, 5, 0), Vector3.new(0, -60, 0), params)
+        land = hit and hit.Position or far
+    end
+    if not velocity then
+        velocity = (land - origin) / 0.45 + Vector3.new(0, 0.5 * workspace.Gravity * 0.45, 0)
+    end
+    local inWater = true
+    if Casting then
+        pcall(function() inWater = Casting:IsPositionInWater(land) end)
+    end
+    return origin, velocity, land, inWater
+end
+
+-- ---------- satu siklus ----------
+local function rollFish()
+    local done, result = false, nil
+    task.spawn(function()
+        local ok, res = pcall(function() return RF_Roll:InvokeServer(state.rod, 0) end)
+        if ok then result = res else warn("[FI] RollFishServer error: " .. tostring(res)) end
+        done = true
+    end)
+    local t0 = os.clock()
+    while not done and os.clock() - t0 < 5 do task.wait() end
+    return done, result
+end
+
+local function rarityOf(result)
+    if type(result) == "string" then return result end
+    if type(result) == "table" then
+        local r = result.rarity or result.Rarity or result.fishRarity
+        if type(r) == "string" then return r end
+        for _, v in pairs(result) do
+            if type(v) == "string" and (RARE[v] or v == "Common" or v == "Uncommon" or v == "Rare") then return v end
+        end
+    end
+    return "Common"
+end
+
+local printedRoll = false
+local function cycle(alive)
+    if not ensureRod() then
+        notify("Pegang rod dulu, baru nyalakan lagi.", 3)
+        task.wait(2)
+        return
+    end
+    local origin, velocity, land, inWater = castPoints()
+    if not origin then task.wait(0.5) return end
+    if not inWater then
+        notify("Lemparannya tidak kena air. Berdiri di pinggir dan hadap ke air.", 3)
+        task.wait(2)
+        return
+    end
+
+    playAnim("CastAnimation", 2)
+    playSound("Cast")
+    RE_Cast:FireServer(origin, velocity, state.rod, 100, nil, nil)
+    task.wait(state.rollDelay)
+    if not alive() then return end
+    RE_Cast:FireServer(nil, nil, nil, nil, land)
+
+    local ok, result = rollFish()
+    if not ok or not alive() then return end
+    if not printedRoll then
+        printedRoll = true
+        print("[FI] hasil RollFishServer:", result)
+        if type(result) == "table" then
+            for k, v in pairs(result) do print("[FI]   ", k, v) end
+        end
+    end
+    local rarity = rarityOf(result)
+    if RE_Exclaim then RE_Exclaim:FireServer(rarity) end
+    if RARE[rarity] then playSound("rare_") end
+    if RE_Minigame then RE_Minigame:FireServer() end
+    playAnim("PullingAnimation", 2)
+    task.wait(state.catchDelay)
+    if not alive() then return end
+
+    -- kemampuan rod (Glitch dll) dihitung per lemparan oleh server
+    task.spawn(function()
+        local ar = FS:FindFirstChild("AbilityRemotes")
+        local cast = ar and ar:FindFirstChild("NotifyAbilityCast")
+        if cast then pcall(function() cast:InvokeServer() end) end
+    end)
+    if RE_Cleanup then RE_Cleanup:FireServer() end
+    RE_Giver:FireServer({ hookPosition = land + Vector3.new(0, 0.46, 0) })
+    if RE_Success then RE_Success:FireServer() end
+    state.casts += 1
+    state.missStreak += 1
+    playAnim("FinishAnimation", 2.5)
+    task.wait(state.nextDelay)
+end
+
+-- ---------- UI ----------
+local Main = FishTab:AddSection("Blatant Fishing")
+local Stats = Main:AddParagraph({ Title = "Status", Content = "Mati" })
+local function refresh()
+    Stats:SetDesc(string.format("%s\nRod: %s\nLemparan: %d\nDapet: %d\nIkan terakhir: %s",
+        state.on and "Jalan" or "Mati", state.rod or "-", state.casts, state.caught, state.lastFish))
+end
+
+-- server mengirim ini kalau ikannya benar-benar masuk
+if RE_FishAnim then
+    local conn
+    conn = RE_FishAnim.OnClientEvent:Connect(function(data)
+        if not Fluent.__W.Alive then conn:Disconnect() return end
+        if type(data) ~= "table" or data.casterName ~= LocalPlayer.Name then return end
+        state.caught += 1
+        state.missStreak = 0
+        state.lastFish = tostring(data.fishName) .. " (" .. tostring(data.fishRarity) .. ")"
+        if state.on then
+            playSound(RARE[data.fishRarity] and "catch_sound_rare2" or "catch_sound_plop1", 1)
+        end
+        refresh()
+    end)
+end
+
+Main:AddToggle("FI_Blatant", {
+    Title = "Auto Fishing Blatant",
+    Default = false,
+    Callback = function(on)
+        state.on = on
+        state.gen += 1
+        if not on then
+            stopAnim()
+            if RE_Cleanup and state.rod then RE_Cleanup:FireServer() end
+            refresh()
+            return
+        end
+        -- ambil ulang rod dari tangan, supaya ganti rod ikut terbaca
+        local char = LocalPlayer.Character
+        local held = char and char:FindFirstChildOfClass("Tool")
+        if held then state.rod = held.Name end
+        state.casts, state.caught, state.missStreak = 0, 0, 0
+        local myGen = state.gen
+        local function alive() return state.on and state.gen == myGen and Fluent.__W.Alive end
+        task.spawn(function()
+            while alive() do
+                local ok, err = pcall(cycle, alive)
+                if not ok then warn("[FI] " .. tostring(err)); task.wait(1) end
+                if state.missStreak >= 8 then
+                    state.missStreak = 0
+                    notify("8 lemparan tanpa ikan. Naikkan Jeda Dapet.", 5)
+                end
+                refresh()
+            end
+            stopAnim()
+        end)
+    end,
+})
+Main:AddSlider("FI_RollDelay", {
+    Title = "Jeda Lempar (detik)", Default = state.rollDelay, Min = 0.1, Max = 3, Rounding = 2,
+    Callback = function(v) state.rollDelay = tonumber(v) or state.rollDelay end,
+})
+Main:AddSlider("FI_CatchDelay", {
+    Title = "Jeda Dapet (detik)", Default = state.catchDelay, Min = 0.1, Max = 5, Rounding = 2,
+    Callback = function(v) state.catchDelay = tonumber(v) or state.catchDelay end,
+})
+Main:AddSlider("FI_NextDelay", {
+    Title = "Jeda Lempar Berikutnya", Default = state.nextDelay, Min = 0.05, Max = 2, Rounding = 2,
+    Callback = function(v) state.nextDelay = tonumber(v) or state.nextDelay end,
+})
+Main:AddToggle("FI_Sound", {
+    Title = "Suara Lempar & Sukses", Default = true,
+    Callback = function(v) state.sound = v end,
+})
+Main:AddToggle("FI_Anim", {
+    Title = "Animasi Lempar, Tarik, Sukses", Default = true,
+    Callback = function(v) state.anim = v; if not v then stopAnim() end end,
+})
+refresh()
+
+do
+    local W = Fluent.__W
+    local ok, err = pcall(function() W:BuildHome({ Game = "Fishing Island", Version = "v1.0" }, Fluent.__home) end)
+    if not ok then warn("[Sevoice] UI error: " .. tostring(err)) end
+    pcall(function() W:SelectPage("Auto Fishing") end)
+    pcall(function() W:Ready() end)
+    task.delay(2, function() Fluent.__live = true end)
+end
